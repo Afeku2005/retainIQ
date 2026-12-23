@@ -15,7 +15,8 @@ from churn_pipeline import (
     score,
     train,
 )
-from dashboard import run_demo
+from dashboard import run_demo, run_real_demo
+from prepare_online_retail import build_dataset as build_online_retail_dataset
 from prepare_order_inactivity import build_dataset
 from prepare_subscription_churn import build_dataset as build_subscription_churn_dataset
 
@@ -28,6 +29,11 @@ class ChurnPipelineTests(unittest.TestCase):
         self.assertTrue(
             all(0 <= row["churn_probability"] <= 1 for row in result["sample"])
         )
+
+    def test_real_data_demo_explains_how_to_prepare_missing_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with self.assertRaisesRegex(ValueError, "README"):
+                run_real_demo(Path(temporary_directory) / "missing.csv")
 
     def test_subscription_builder_uses_point_in_time_status_and_30_day_label(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -367,6 +373,61 @@ class ChurnPipelineTests(unittest.TestCase):
                     "customer_id",
                     flag_rate=0,
                 )
+
+    def test_gap_keeps_overlapping_outcomes_out_of_training(self) -> None:
+        dates = pd.Series(pd.date_range("2025-01-01", periods=12, freq="MS").repeat(4))
+        target = pd.Series([0, 1] * 24)
+        folds = chronological_folds(dates, target, gap_days=90)
+        self.assertTrue(folds)
+        for train_rows, validation_rows in folds:
+            gap = dates.iloc[validation_rows].min() - dates.iloc[train_rows].max()
+            self.assertGreaterEqual(gap.days, 90)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "data.csv"
+            pd.DataFrame({"date": dates, "x": range(48), "churn": target}).to_csv(
+                path, index=False
+            )
+            metrics = train(
+                path, "churn", path.with_suffix(".joblib"), date_column="date", gap_days=90
+            )
+            # Holdout starts 2025-10-01, so training stops at 2025-07-01 (92 days).
+            self.assertEqual(metrics["train_rows"], 28)
+
+    def test_online_retail_features_ignore_orders_after_the_snapshot(self) -> None:
+        orders = [
+            # invoice, product, quantity, date, price, customer
+            ("1", "A", 2, "2010-01-01", 5.0, 1),
+            ("2", "B", 1, "2010-06-21", 10.0, 1),
+            ("2", "B", 1, "2010-06-21", 10.0, 1),  # repeated row
+            ("C3", "B", -1, "2010-06-25", 10.0, 1),  # return, not a purchase
+            ("4", "A", 1, "2010-09-29", 99.0, 1),  # day 90: inside the window
+            ("5", "A", 1, "2010-06-01", 3.0, 2),
+            ("6", "A", 1, "2010-09-30", 3.0, 2),  # day 91: too late
+            ("7", "A", 1, "2010-06-01", 3.0, None),
+            ("8", "A", 1, "2010-01-01", 3.0, 3),  # inactive for over 180 days
+        ]
+        data = pd.DataFrame(
+            orders,
+            columns=["Invoice", "StockCode", "Quantity", "InvoiceDate", "Price", "Customer ID"],
+        ).assign(Country="United Kingdom")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data["InvoiceDate"] = pd.to_datetime(data["InvoiceDate"])
+            with pd.ExcelWriter(root / "orders.xlsx") as workbook:
+                data.iloc[:4].to_excel(workbook, sheet_name="Year 1", index=False)
+                data.iloc[4:].to_excel(workbook, sheet_name="Year 2", index=False)
+            summary = build_online_retail_dataset(root / "orders.xlsx", root / "out.csv")
+            result = pd.read_csv(root / "out.csv").set_index("customer_id")
+        self.assertEqual(summary["snapshots"], 1)
+        self.assertEqual(result["snapshot_date"].unique().tolist(), ["2010-07-01"])
+        self.assertEqual(sorted(result.index), [1, 2])
+        self.assertEqual(result["no_purchase_next_90d"].to_dict(), {1: 0, 2: 1})
+        self.assertEqual(result.loc[1, "days_since_last_purchase"], 10)
+        self.assertEqual(result.loc[1, "orders_total"], 2)
+        self.assertEqual(result.loc[1, "spend_total"], 20)
+        self.assertEqual(result.loc[1, "returns_total"], 1)
+        self.assertTrue(pd.isna(result.loc[2, "average_days_between_purchases"]))
 
 
 if __name__ == "__main__":

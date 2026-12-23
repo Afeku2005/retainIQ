@@ -7,18 +7,58 @@ scores future customer rows.
 
 ## Browser demo
 
-Launch a local dashboard that runs the synthetic generate/train/evaluate/score
-flow and displays holdout metrics plus example scores:
-
 ```powershell
 python dashboard.py
 ```
 
-Open `http://127.0.0.1:8000` in a browser and click **Run synthetic demo**.
-The dashboard binds to localhost only, uses temporary files, and deletes them
-when each run finishes. It does not upload or read the provided customer CSVs.
-Its synthetic predictions are for demonstration only and must not be used for
-customer decisions. Press `Ctrl+C` in the terminal to stop it.
+Open `http://127.0.0.1:8000` in a browser. **Run synthetic demo** works straight
+away with made-up customers. **Run real-data demo** needs the one-time setup
+below. The dashboard binds to localhost only and never reads or uploads your own
+customer CSVs. Do not use either demo for decisions about your customers. Press
+`Ctrl+C` in the terminal to stop it.
+
+## Real-data demo
+
+This uses [Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii):
+real orders from a UK online gift shop, December 2009 to December 2011. Download
+it, put `online_retail_II.xlsx` in `data/raw/`, then run:
+
+```powershell
+python prepare_online_retail.py
+python dashboard.py
+```
+
+To train a saved model instead of using the dashboard:
+
+```powershell
+python churn_pipeline.py train `
+  --data data/processed/online-retail.csv `
+  --target no_purchase_next_90d `
+  --date-column snapshot_date `
+  --gap-days 90 `
+  --model-out artifacts/online-retail.joblib
+```
+
+Each month, the model looks at customers who bought in the last 180 days and
+predicts who will buy nothing in the next 90 days. That is a sign of lost
+interest, not a confirmed cancellation. `--gap-days` keeps training outcomes from
+overlapping the test period.
+
+Results on June to September 2011, after training on data up to March 2011:
+
+| | Model | Time since last purchase | Fewest orders |
+|---|---|---|---|
+| ROC-AUC (0.5 is guessing) | 0.769 | 0.659 | 0.740 |
+| Top 10% flagged who did not return | 81.1% | 68.2% | 73.0% |
+
+Overall, 45.2% of customers did not return. The model describes this shop, many
+of whose customers are wholesalers, in 2009 to 2011. Train on your own orders
+before using it for your business.
+
+Data: Chen, D. (2019). *Online Retail II*. UCI Machine Learning Repository.
+https://doi.org/10.24432/C5CG6D. Licensed under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The data is not
+included in this repository.
 
 ## Quick start
 
