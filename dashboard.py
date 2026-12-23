@@ -69,9 +69,9 @@ PAGE = """<!doctype html>
       <div class="grid">
         <div class="card"><span>Holdout ROC-AUC</span><strong id="auc">—</strong></div>
         <div class="card"><span>Average precision</span><strong id="ap">—</strong></div>
-        <div class="card"><span>Positive-class recall</span><strong id="recall">—</strong></div>
-        <div class="card"><span>Positive-class precision</span><strong id="precision">—</strong></div>
-        <div class="card"><span>Majority baseline accuracy</span><strong id="baseline">—</strong></div>
+        <div class="card"><span>Share of cancellations caught</span><strong id="recall">—</strong></div>
+        <div class="card"><span>Flagged customers who cancelled</span><strong id="precision">—</strong></div>
+        <div class="card"><span>Better than random by</span><strong id="lift">—</strong></div>
         <div class="card"><span>Holdout rows</span><strong id="rows">—</strong></div>
       </div>
       <section>
@@ -79,7 +79,7 @@ PAGE = """<!doctype html>
         <ol>
           <li>Generated synthetic customer history.</li>
           <li>Split it into training and holdout sets; preprocessing was fit on training data only.</li>
-          <li>Trained a class-balanced logistic-regression model and evaluated it on the holdout.</li>
+          <li>Compared two model types on the training data, then evaluated the better one on the holdout.</li>
           <li>Scored a small sample to demonstrate the output format.</li>
         </ol>
         <p id="interpretation"></p>
@@ -89,7 +89,7 @@ PAGE = """<!doctype html>
         <p>These sample rows illustrate the score output; use holdout metrics to evaluate the model.</p>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Demo customer</th><th>Churn probability</th><th>Prediction at 0.5</th><th>Synthetic outcome</th></tr></thead>
+            <thead><tr><th>Demo customer</th><th>Churn probability</th><th>High risk (top 10%)</th><th>Synthetic outcome</th></tr></thead>
             <tbody id="sample"></tbody>
           </table>
         </div>
@@ -115,10 +115,10 @@ PAGE = """<!doctype html>
         document.querySelector("#ap").textContent = m.average_precision.toFixed(3);
         document.querySelector("#recall").textContent = percent(m.recall);
         document.querySelector("#precision").textContent = percent(m.precision);
-        document.querySelector("#baseline").textContent = percent(m.majority_baseline_accuracy);
+        document.querySelector("#lift").textContent = `${m.lift.toFixed(1)}×`;
         document.querySelector("#rows").textContent = m.test_rows.toLocaleString();
         document.querySelector("#interpretation").textContent =
-          `The holdout positive rate is ${percent(m.test_positive_rate)}; average precision is ` +
+          `Selected model: ${m.selected_model.replaceAll("_", " ")}. The holdout positive rate is ${percent(m.test_positive_rate)}; average precision is ` +
           `${m.average_precision.toFixed(3)} versus a ${m.average_precision_baseline.toFixed(3)} ` +
           `positive-rate baseline. Treat this synthetic run as a software demonstration, not a usable model.`;
         const body = document.querySelector("#sample");
@@ -128,7 +128,7 @@ PAGE = """<!doctype html>
           const values = [
             customer.customer_id,
             percent(customer.churn_probability),
-            customer.predicted_to_cancel ? "Yes" : "No",
+            customer.high_risk ? "Yes" : "No",
             customer.actual_churn ? "Canceled" : "Stayed"
           ];
           for (let i = 0; i < values.length; i++) {
@@ -136,7 +136,7 @@ PAGE = """<!doctype html>
             cell.textContent = String(values[i]);
             if (i === 2) {
               const pill = document.createElement("span");
-              pill.className = `pill${customer.predicted_to_cancel ? " yes" : ""}`;
+              pill.className = `pill${customer.high_risk ? " yes" : ""}`;
               pill.textContent = String(values[i]);
               cell.replaceChildren(pill);
             }
@@ -178,13 +178,13 @@ def run_demo() -> dict[str, Any]:
             {
                 "customer_id": str(customer_id),
                 "churn_probability": float(probability),
-                "predicted_to_cancel": bool(predicted),
+                "high_risk": bool(high_risk),
                 "actual_churn": bool(actual),
             }
-            for customer_id, probability, predicted, actual in zip(
+            for customer_id, probability, high_risk, actual in zip(
                 to_score["customer_id"],
                 predictions["churn_probability"],
-                predictions["predicted_to_cancel"],
+                predictions["high_risk"],
                 demo_data.loc[to_score.index, "churn"],
                 strict=True,
             )

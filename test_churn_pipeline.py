@@ -2,9 +2,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import joblib
+import numpy as np
 import pandas as pd
 
-from churn_pipeline import generate_demo, normalize_target, score, train
+from churn_pipeline import (
+    build_model,
+    chronological_folds,
+    flag_highest_risk,
+    generate_demo,
+    normalize_target,
+    score,
+    train,
+)
 from dashboard import run_demo
 from prepare_order_inactivity import build_dataset
 from prepare_subscription_churn import build_dataset as build_subscription_churn_dataset
@@ -111,6 +121,10 @@ class ChurnPipelineTests(unittest.TestCase):
             self.assertEqual(training.loc["C4", "status_at_snapshot"], "paused")
             self.assertEqual(training.loc["C4", "paused_events_before"], 1)
             self.assertNotIn("current_status", training.columns)
+            self.assertEqual(training.loc["C4", "days_since_last_pause"], 12)
+            self.assertTrue(pd.isna(training.loc["C1", "days_since_last_pause"]))
+            self.assertEqual(training.loc["C4", "days_in_current_status"], 12)
+            self.assertEqual(training.loc["C1", "days_in_current_status"], 31)
 
     def test_order_builder_creates_privacy_minimized_future_proxy_label(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -227,7 +241,11 @@ class ChurnPipelineTests(unittest.TestCase):
             scores = pd.read_csv(output_path)
             self.assertEqual(len(scores), 15)
             self.assertIn("churn_probability", scores.columns)
-            self.assertIn("predicted_to_cancel", scores.columns)
+            self.assertEqual(sorted(scores["risk_rank"]), list(range(1, 16)))
+            self.assertEqual(scores["high_risk"].sum(), 2)
+            self.assertEqual(
+                scores.loc[scores["high_risk"], "risk_rank"].max(), 2
+            )
             self.assertTrue(scores["churn_probability"].between(0, 1).all())
 
     def test_score_reports_feature_schema_mismatch(self) -> None:
@@ -277,6 +295,78 @@ class ChurnPipelineTests(unittest.TestCase):
             self.assertTrue(
                 pd.read_csv(output_path)["churn_probability"].between(0, 1).all()
             )
+
+    def test_flag_highest_risk_limits_group_size_even_with_ties(self) -> None:
+        flags = flag_highest_risk(np.array([0.1, 0.9, 0.5, 0.2, 0.3]), 0.4)
+        self.assertEqual(flags.tolist(), [False, True, True, False, False])
+        self.assertEqual(flag_highest_risk(np.full(100, 0.5), 0.1).sum(), 10)
+
+    def test_missing_values_are_not_treated_as_typical_values(self) -> None:
+        # Customers with no value churn; customers with any value stay.
+        values = pd.DataFrame({"days_since": [np.nan] * 50 + list(range(50))})
+        target = pd.Series([1] * 50 + [0] * 50)
+        for name in ("logistic_regression", "gradient_boosting"):
+            with self.subTest(model=name):
+                model = build_model(values, name).fit(values, target)
+                blank, median = model.predict_proba(
+                    pd.DataFrame({"days_since": [np.nan, 24.5]})
+                )[:, 1]
+                self.assertGreater(blank, 0.8)
+                self.assertLess(median, 0.2)
+
+    def test_probabilities_match_the_actual_churn_rate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            generate_demo(root / "customers.csv", rows=4000, random_state=3)
+            metrics = train(
+                root / "customers.csv", "churn", root / "model.joblib", "customer_id"
+            )
+            self.assertAlmostEqual(
+                metrics["mean_predicted_probability"],
+                metrics["test_positive_rate"],
+                delta=0.04,
+            )
+            self.assertAlmostEqual(metrics["predicted_positive_rate"], 0.1, delta=0.01)
+            self.assertGreater(metrics["lift"], 1)
+            self.assertEqual(
+                set(metrics["model_comparison"]),
+                {"logistic_regression", "gradient_boosting"},
+            )
+            self.assertIn(metrics["selected_model"], metrics["model_comparison"])
+
+    def test_chronological_folds_always_validate_on_later_dates(self) -> None:
+        dates = pd.Series(pd.date_range("2025-01-01", periods=8, freq="MS").repeat(4))
+        target = pd.Series([0, 1] * 16)
+        folds = chronological_folds(dates, target)
+        self.assertEqual(len(folds), 3)
+        for train_rows, validation_rows in folds:
+            self.assertLess(
+                dates.iloc[train_rows].max(), dates.iloc[validation_rows].min()
+            )
+
+    def test_score_rejects_models_saved_by_the_old_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            generate_demo(root / "customers.csv", rows=200)
+            train(root / "customers.csv", "churn", root / "model.joblib", "customer_id")
+            artifact = joblib.load(root / "model.joblib")
+            del artifact["flag_rate"]
+            joblib.dump(artifact, root / "model.joblib")
+            with self.assertRaisesRegex(ValueError, "[Rr]etrain"):
+                score(root / "customers.csv", root / "model.joblib", root / "out.csv")
+
+    def test_flag_rate_must_be_a_valid_share(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            generate_demo(root / "customers.csv", rows=200)
+            with self.assertRaisesRegex(ValueError, "flag_rate"):
+                train(
+                    root / "customers.csv",
+                    "churn",
+                    root / "model.joblib",
+                    "customer_id",
+                    flag_rate=0,
+                )
 
 
 if __name__ == "__main__":

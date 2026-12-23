@@ -2,7 +2,7 @@
 
 This is a local, end-to-end batch pipeline for estimating whether a customer is
 likely to cancel. It generates example data, validates and preprocesses a CSV,
-trains and evaluates a logistic-regression model, saves the fitted model, and
+trains and evaluates a model, saves the fitted model, and
 scores future customer rows.
 
 ## Browser demo
@@ -76,7 +76,8 @@ Supply one row per customer with a binary cancellation outcome in the training
 CSV. Each feature column is inferred as numeric or categorical. The optional
 snapshot date is only for creating a chronological evaluation split; it is
 never used as a model feature. The pipeline
-imputes missing numeric values with the training median, imputes categorical
+marks missing numeric values as missing (so "never happened" is not mistaken for
+a typical value), imputes categorical
 values with the training mode, scales numeric features, and one-hot encodes
 categories. Unseen categories at scoring time are supported. The scorer checks
 that feature columns match the model's training schema and retains the optional
@@ -90,14 +91,27 @@ before using scores to contact customers.
 
 ## Outputs and evaluation
 
-Training prints holdout accuracy, precision, recall, F1, ROC-AUC,
-average-precision, confusion matrix, and a classification report. The model
-uses a 0.5 probability threshold and class-balanced logistic regression.
-Scoring emits a probability and prediction column named for the configured
-target (for example, `churn_probability` / `predicted_to_cancel` for the
-default `churn` target), plus the ID column when configured. Tune the threshold
-against intervention cost and capacity using validation data rather than
-treating 0.5 as universally optimal.
+Training compares logistic regression with gradient-boosted trees using only the
+training rows, and keeps the one with the better average precision. With
+`--date-column`, each comparison trains on earlier dates and validates on later
+ones. The holdout is used only for the final evaluation.
+
+Probabilities are not class-balanced, so they should be close to real churn
+rates: compare `mean_predicted_probability` with `test_positive_rate`. Customers
+are flagged by rank instead of a fixed 0.5 threshold. By default the top 10% are
+flagged; change this when training, for example `--flag-rate 0.05`, to match how
+many customers you can contact.
+
+Training prints `lift` (how many times more often flagged customers cancel than
+average; 1.0 is no better than random), precision and recall for the flagged
+group, ROC-AUC, average precision, Brier score, a confusion matrix, and a
+classification report.
+
+Scoring writes the ID column when configured, a probability column named for the
+target (for example `churn_probability`), `risk_rank` (1 is the highest risk),
+and `high_risk`. Ranks and flags are relative to the customers in that file, so
+score your whole customer list together; a file with one customer always flags
+that customer. Models saved by earlier versions must be retrained.
 
 The included generated data is synthetic and its scores are not evidence of
 real-world model quality. A serialized `joblib` file can execute code when
@@ -146,7 +160,8 @@ python churn_pipeline.py train `
 The builder uses only snapshots marked complete, includes subscriptions whose
 status was active or paused at the snapshot, and labels a cancellation event
 between the snapshot date (exclusive) and the 30-day window end (inclusive).
-Features are tenure and status events recorded before each snapshot. It does
+Features are tenure, time in the current status, counts of status events, and days
+since the last pause and reactivation, as known at each snapshot. It does
 not use current plan, billing cycle, current status, or other present-day
 subscription fields because these exports do not establish what those values
 were historically. It excludes incomplete October 2026 labels.
@@ -160,6 +175,9 @@ before using the model. The source data's labels and history quality determine
 whether results are meaningful.
 
 ### Evaluation on the supplied files
+
+These results are from the earlier class-balanced model with a 0.5 threshold and
+have not been rerun with the current version.
 
 The generated dataset contains 47,427 rows for 4,567 customers; 1,846 rows
 (3.9%) are positive cancellation outcomes. The chronological holdout covers
