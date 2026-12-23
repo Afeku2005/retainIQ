@@ -174,14 +174,30 @@ def build_dataset(
                 frame["customer_id"].map(recent_counts).fillna(0).astype("int64")
             )
 
-        prior_reactivations = prior_events.loc[
-            prior_events["event_type"] == "reactivated"
-        ].groupby("customer_id")["event_date"].max()
-        last_reactivation_dates = pd.to_datetime(
-            frame["customer_id"].map(prior_reactivations.to_dict())
+        # Blank means the event never happened before the snapshot.
+        for event_type, column in (
+            ("reactivated", "days_since_last_reactivation"),
+            ("paused", "days_since_last_pause"),
+        ):
+            last_event_dates = prior_events.loc[
+                prior_events["event_type"] == event_type
+            ].groupby("customer_id")["event_date"].max()
+            frame[column] = (
+                snapshot_date
+                - pd.to_datetime(frame["customer_id"].map(last_event_dates.to_dict()))
+            ).dt.days
+
+        previous_status = as_of_events.groupby("customer_id")["status_after"].shift()
+        status_changed = previous_status.isna() | (
+            as_of_events["status_after"] != previous_status
         )
-        frame["days_since_last_reactivation"] = (
-            snapshot_date - last_reactivation_dates
+        status_since = (
+            as_of_events.loc[status_changed]
+            .groupby("customer_id")["event_date"]
+            .max()
+        )
+        frame["days_in_current_status"] = (
+            snapshot_date - frame["customer_id"].map(status_since)
         ).dt.days
 
         cancellation_ids = set(
