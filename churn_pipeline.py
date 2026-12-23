@@ -146,7 +146,7 @@ def flag_highest_risk(probabilities: np.ndarray, flag_rate: float) -> np.ndarray
 
 
 def chronological_folds(
-    dates: pd.Series, target: pd.Series, max_folds: int = 3
+    dates: pd.Series, target: pd.Series, max_folds: int = 3, gap_days: int = 0
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Split rows so each fold trains on earlier dates and validates on later ones."""
     blocks = np.array_split(np.sort(dates.unique()), max_folds + 1)
@@ -154,7 +154,11 @@ def chronological_folds(
     for block in blocks[1:]:
         if len(block) == 0:
             continue
-        train_rows = np.flatnonzero(dates < block[0])
+        train_rows = np.flatnonzero(
+            dates <= pd.Timestamp(block[0]) - pd.Timedelta(days=gap_days)
+            if gap_days
+            else dates < block[0]
+        )
         validation_rows = np.flatnonzero(dates.isin(block))
         if (
             target.iloc[train_rows].nunique() == 2
@@ -169,10 +173,11 @@ def select_model(
     target: pd.Series,
     dates: pd.Series | None,
     random_state: int,
+    gap_days: int = 0,
 ) -> tuple[str, dict[str, float]]:
     """Pick the model with the best average precision, using training rows only."""
     if dates is not None:
-        folds = chronological_folds(dates, target)
+        folds = chronological_folds(dates, target, gap_days=gap_days)
     else:
         fold_count = min(5, int(target.value_counts().min()))
         folds = (
@@ -225,6 +230,7 @@ def train(
     random_state: int = 42,
     date_column: str | None = None,
     flag_rate: float = DEFAULT_FLAG_RATE,
+    gap_days: int = 0,
 ) -> dict[str, Any]:
     data = _read_csv(data_path)
     if target_column not in data.columns:
@@ -239,6 +245,10 @@ def train(
         raise ValueError("test_size must be between 0 and 1 (exclusive).")
     if not 0 < flag_rate < 1:
         raise ValueError("flag_rate must be between 0 and 1 (exclusive).")
+    if gap_days < 0:
+        raise ValueError("gap_days must not be negative.")
+    if gap_days and not date_column:
+        raise ValueError("gap_days requires a date column.")
 
     target = normalize_target(data[target_column])
     excluded_columns = [target_column]
@@ -270,9 +280,13 @@ def train(
         test_date_count = max(1, int(np.ceil(len(unique_dates) * test_size)))
         test_start = unique_dates.iloc[-test_date_count]
         test_mask = snapshot_dates >= test_start
-        x_train, x_test = features.loc[~test_mask], features.loc[test_mask]
-        y_train, y_test = target.loc[~test_mask], target.loc[test_mask]
-        train_dates = snapshot_dates.loc[~test_mask]
+        # Outcomes of rows inside the gap would overlap the holdout period.
+        train_mask = ~test_mask
+        if gap_days:
+            train_mask &= snapshot_dates <= test_start - pd.Timedelta(days=gap_days)
+        x_train, x_test = features.loc[train_mask], features.loc[test_mask]
+        y_train, y_test = target.loc[train_mask], target.loc[test_mask]
+        train_dates = snapshot_dates.loc[train_mask]
         validation_strategy = "chronological"
         test_period_start = test_start.isoformat()
         test_period_end = snapshot_dates.max().isoformat()
@@ -296,7 +310,7 @@ def train(
         )
 
     selected_model, model_comparison = select_model(
-        x_train, y_train, train_dates, random_state
+        x_train, y_train, train_dates, random_state, gap_days
     )
     model = build_model(x_train, selected_model, random_state)
     model.fit(x_train, y_train)
@@ -310,6 +324,7 @@ def train(
         "selected_model": selected_model,
         "model_comparison": model_comparison,
         "flag_rate": flag_rate,
+        "gap_days": gap_days,
         "test_rows": int(len(y_test)),
         "train_rows": int(len(y_train)),
         "positive_rate": float(target.mean()),
@@ -494,6 +509,12 @@ def _parser() -> argparse.ArgumentParser:
         default=DEFAULT_FLAG_RATE,
         help="Share of customers to flag as high risk, e.g. 0.1 for the top 10%%.",
     )
+    train_parser.add_argument(
+        "--gap-days",
+        type=int,
+        default=0,
+        help="Days to leave out before the holdout; use the length of the outcome window.",
+    )
 
     score_parser = commands.add_parser("score", help="Score new customers.")
     score_parser.add_argument("--data", type=Path, required=True)
@@ -519,6 +540,7 @@ def main() -> None:
             args.random_state,
             args.date_column,
             args.flag_rate,
+            args.gap_days,
         )
         print(json.dumps(metrics, indent=2))
         print(f"Model saved to {args.model_out}")
